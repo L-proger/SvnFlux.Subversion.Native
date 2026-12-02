@@ -1,18 +1,33 @@
+using System.Text.Json;
+
 namespace SvnFlux.Subversion.Native.Build;
 
 internal static class DependencyCatalog {
-    public const string SubversionVersion = "1.16.0-dev";
-    public const string SubversionCommit = "6e6a9b0ddf0d745be7b56f6f1804fbc8216bd067";
+    private sealed record Pins(string SubversionVersion, string SubversionCommit, Dictionary<string, SourceArchive> Archives);
+    private static readonly Pins Sources = LoadPins();
 
-    public static readonly SourceArchive Zlib = new("zlib-1.3.2", "https://github.com/madler/zlib/archive/refs/tags/v1.3.2.tar.gz", "zlib-1.3.2.tar.gz");
-    public static readonly SourceArchive Sqlite = new("sqlite-amalgamation-3530300", "https://www.sqlite.org/2026/sqlite-amalgamation-3530300.zip", "sqlite-amalgamation-3530300.zip");
-    public static readonly SourceArchive Apr = new("apr-1.7.6", "https://archive.apache.org/dist/apr/apr-1.7.6.tar.bz2", "apr-1.7.6.tar.bz2");
-    public static readonly SourceArchive AprUtil = new("apr-util-1.6.3", "https://archive.apache.org/dist/apr/apr-util-1.6.3.tar.bz2", "apr-util-1.6.3.tar.bz2");
-    public static readonly SourceArchive Serf = new("serf-1.3.10", "https://archive.apache.org/dist/serf/serf-1.3.10.tar.bz2", "serf-1.3.10.tar.bz2");
-    public static readonly SourceArchive Expat = new("expat-2.8.2", "https://github.com/libexpat/libexpat/releases/download/R_2_8_2/expat-2.8.2.tar.gz", "expat-2.8.2.tar.gz");
-    public static readonly SourceArchive Subversion = new($"subversion-{SubversionCommit}", $"https://github.com/apache/subversion/archive/{SubversionCommit}.tar.gz", $"subversion-{SubversionCommit}.tar.gz");
+    private static Pins LoadPins() {
+        using var stream = typeof(DependencyCatalog).Assembly.GetManifestResourceStream("sources.json")
+            ?? throw new InvalidOperationException("Missing source manifest.");
+        return JsonSerializer.Deserialize<Pins>(stream) ?? throw new InvalidDataException("Invalid source manifest.");
+    }
 
-    public static SourceArchive[] All => [Zlib, Sqlite, Apr, AprUtil, Serf, Expat, Subversion];
+    public static string SubversionVersion => Sources.SubversionVersion;
+    public static string SubversionCommit => Sources.SubversionCommit;
+    public static SourceArchive Zlib => Sources.Archives[nameof(Zlib)];
+    public static SourceArchive Sqlite => Sources.Archives[nameof(Sqlite)];
+    public static SourceArchive Apr => Sources.Archives[nameof(Apr)];
+    public static SourceArchive AprUtil => Sources.Archives[nameof(AprUtil)];
+    public static SourceArchive Serf => Sources.Archives[nameof(Serf)];
+    public static SourceArchive Expat => Sources.Archives[nameof(Expat)];
+    public static SourceArchive Subversion => Sources.Archives[nameof(Subversion)];
+    public static SourceArchive[] All => [.. Sources.Archives.Values];
+
+    // OpenSSL comes from the pinned NuGet package, not from a source archive.
+    public const string OpenSslPackageName = "openssl-native";
+    public const string OpenSslVersion = "3.5.5";
+    public const string SConsVersion = "4.10.1";
+    public const string SharpCompressVersion = "0.49.1";
 }
 
-internal sealed record SourceArchive(string DirectoryName, string Url, string FileName, bool ExtractIntoNamedDirectory = false);
+internal sealed record SourceArchive(string DirectoryName, string Url, string FileName, string Sha256, bool ExtractIntoNamedDirectory = false);

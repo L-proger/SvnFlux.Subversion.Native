@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using SharpCompress.Common;
 using SharpCompress.Readers;
 
@@ -11,15 +12,24 @@ internal static class Infrastructure {
     private static readonly List<string> ToolDirectories = [];
 
     public static async Task<string> DownloadAndExtractAsync(SourceArchive source, string downloadsDirectory, string sourcesDirectory, CancellationToken cancellationToken) {
-        var destination = Path.Combine(sourcesDirectory, source.DirectoryName);
-        if (Directory.Exists(destination)) {
-            Console.WriteLine($"Using {source.DirectoryName}");
-            return destination;
+        if (source.Sha256.Length != 64 || !source.Sha256.All(Uri.IsHexDigit)) {
+            throw new InvalidOperationException($"Dependency '{source.DirectoryName}' has no pinned SHA-256 in the catalog.");
         }
-
         Directory.CreateDirectory(downloadsDirectory);
         Directory.CreateDirectory(sourcesDirectory);
+        var destination = Path.Combine(sourcesDirectory, source.DirectoryName);
         var archivePath = Path.Combine(downloadsDirectory, source.FileName);
+        var markerPath = destination + ".complete";
+
+        // A cached source tree is trusted only with its completion marker matching the archive hash.
+        if (Directory.Exists(destination)) {
+            if (File.Exists(markerPath) && File.ReadAllText(markerPath).Trim().Equals(source.Sha256, StringComparison.OrdinalIgnoreCase) && File.Exists(archivePath)) {
+                Console.WriteLine($"Using {source.DirectoryName}");
+                return destination;
+            }
+            Console.WriteLine($"Source {source.DirectoryName} has no valid completion marker; re-extracting.");
+        }
+
         if (!File.Exists(archivePath)) {
             Console.WriteLine($"Downloading {source.Url}");
             var temporaryPath = archivePath + ".download";
@@ -33,20 +43,75 @@ internal static class Infrastructure {
             File.Move(temporaryPath, archivePath, true);
         }
 
+        // Fresh and cached archives alike are always verified against the pinned hash.
+        var archiveHash = Sha256File(archivePath);
+        if (!archiveHash.Equals(source.Sha256, StringComparison.OrdinalIgnoreCase)) {
+            throw new InvalidOperationException($"Archive {source.FileName} has SHA-256 {archiveHash} but the catalog pins {source.Sha256}. Refusing to extract; update the pinned hash only when the dependency pin itself changes.");
+        }
+
         Console.WriteLine($"Extracting {source.FileName}");
         var extractionRoot = source.ExtractIntoNamedDirectory ? destination : sourcesDirectory;
-        Directory.CreateDirectory(extractionRoot);
-        using var archiveStream = File.OpenRead(archivePath);
-        using var reader = ReaderFactory.OpenReader(archiveStream);
-        while (reader.MoveToNextEntry()) {
-            if (!reader.Entry.IsDirectory) {
-                reader.WriteEntryToDirectory(extractionRoot, new ExtractionOptions { ExtractFullPath = true, Overwrite = true });
+        // Extraction goes to a scratch directory first; the destination is only populated on success.
+        var staging = extractionRoot + ".extracting-" + Guid.NewGuid().ToString("N");
+        try {
+            Directory.CreateDirectory(staging);
+            using (var archiveStream = File.OpenRead(archivePath))
+            using (var reader = ReaderFactory.OpenReader(archiveStream)) {
+                while (reader.MoveToNextEntry()) {
+                    if (reader.Entry.IsDirectory) {
+                        continue;
+                    }
+                    var entryKey = reader.Entry.Key ?? throw new InvalidOperationException($"Archive {source.FileName} contains an entry without a path.");
+                    var targetPath = Path.GetFullPath(Path.Combine(staging, entryKey));
+                    if (!targetPath.StartsWith(Path.GetFullPath(staging) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) {
+                        throw new InvalidOperationException($"Archive {source.FileName} contains an escaping entry '{entryKey}'.");
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+                    reader.WriteEntryToFile(targetPath, new ExtractionOptions { Overwrite = true });
+                }
+            }
+            if (Directory.Exists(destination)) {
+                Directory.Delete(destination, true);
+            }
+            if (source.ExtractIntoNamedDirectory) {
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                Directory.Move(staging, destination);
+            } else {
+                // Entries carry the top-level directory inside the archive; merge trees.
+                foreach (var moved in Directory.EnumerateDirectories(staging)) {
+                    var movedDestination = Path.Combine(extractionRoot, Path.GetFileName(moved));
+                    if (Directory.Exists(movedDestination)) {
+                        Directory.Delete(movedDestination, true);
+                    }
+                    Directory.Move(moved, movedDestination);
+                }
+                foreach (var file in Directory.EnumerateFiles(staging)) {
+                    File.Move(file, Path.Combine(extractionRoot, Path.GetFileName(file)), true);
+                }
+                Directory.Delete(staging, true);
+            }
+            staging = null;
+        } finally {
+            if (staging is not null && Directory.Exists(staging)) {
+                try {
+                    Directory.Delete(staging, true);
+                } catch (IOException) {
+                    // Leave the scratch directory for manual inspection; the destination stays untouched.
+                }
             }
         }
+
         if (!Directory.Exists(destination)) {
             throw new InvalidOperationException($"Archive {source.FileName} did not produce {destination}.");
         }
+        // The completion marker is written only after a successful extraction.
+        File.WriteAllText(markerPath, source.Sha256);
         return destination;
+    }
+
+    public static string Sha256File(string path) {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
     public static string RequireTool(string name) {
@@ -120,6 +185,28 @@ internal static class Infrastructure {
         }
         return output;
     }
+
+    /// <summary>Run a git command in the repository; returns output without throwing on dirty status.</summary>
+    public static string GitCapture(string repositoryRoot, IEnumerable<string> arguments) {
+        var startInfo = new ProcessStartInfo("git") {
+            WorkingDirectory = repositoryRoot,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in arguments) {
+            startInfo.ArgumentList.Add(argument);
+        }
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start git.");
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0) {
+            throw new InvalidOperationException($"git {string.Join(' ', arguments)} exited with code {process.ExitCode}.");
+        }
+        return output;
+    }
+
+    public static string CaptureCommand(string command) => CaptureCommand(command, CaptureCurrentEnvironment());
 
     private static string CaptureCommand(string command, IReadOnlyDictionary<string, string> environment) {
         var startInfo = new ProcessStartInfo("cmd.exe") {

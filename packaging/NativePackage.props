@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.txt" Pack="true" PackagePath="LICENSE.txt" />
+    <None Include="$(MSBuildThisFileDirectory)licenses/*.txt" Pack="true" PackagePath="licenses/" />
+  </ItemGroup>
+</Project>

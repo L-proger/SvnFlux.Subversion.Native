@@ -5,8 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- Dependency restore is locked: openssl-native and SharpCompress versions are pinned by hash. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedCondition Condition="'$(CI)' == 'true'">true</RestoreLockedCondition>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../packaging/sources.json" LogicalName="sources.json" />
     <PackageReference Include="openssl-native" Version="3.5.5" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
     <PackageReference Include="SharpCompress" Version="0.49.1" />
   </ItemGroup>

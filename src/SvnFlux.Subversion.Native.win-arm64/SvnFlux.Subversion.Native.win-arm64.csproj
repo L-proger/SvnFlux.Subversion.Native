@@ -13,6 +13,7 @@
     <None Include="$(ManagedOutput)" Pack="true" PackagePath="lib/net10.0/SvnFlux.Subversion.dll" />
     <None Include="$(MSBuildThisFileDirectory)..\..\README.md" Pack="true" PackagePath="README.md" />
   </ItemGroup>
+  <Import Project="../../packaging/NativePackage.props" />
   <Target Name="RequireNativeRuntime" BeforeTargets="Pack">
     <Error Condition="!Exists('$(NativeOutput)\libsvn_client-1.dll')" Text="Native runtime is missing. Run SvnFlux.Subversion.Native.Build --rid win-arm64 first." />
     <Error Condition="!Exists('$(ManagedOutput)')" Text="Managed P/Invoke wrapper is missing. Generate and build the win-arm64 bindings first." />

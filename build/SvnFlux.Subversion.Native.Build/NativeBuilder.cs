@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace SvnFlux.Subversion.Native.Build;
 
 internal sealed class NativeBuilder {
@@ -15,17 +18,87 @@ internal sealed class NativeBuilder {
         artifactsRoot = Path.Combine(repositoryRoot, "artifacts");
     }
 
-    private string CacheRoot => Path.Combine(nativeRoot, ".build");
-    private string BuildRoot => Path.Combine(CacheRoot, target.Rid);
-    private string InstallRoot => Path.Combine(BuildRoot, "install");
+    public string CacheRoot => Path.Combine(nativeRoot, ".build");
+    public string BuildRoot => Path.Combine(CacheRoot, target.Rid);
+    public string InstallRoot => Path.Combine(BuildRoot, "install");
+    public string CacheReceiptPath => Path.Combine(BuildRoot, "native-build-result.json");
+    public string SourcesRoot => Path.Combine(BuildRoot, "sources");
+    public string SdkStagingRoot => Path.Combine(BuildRoot, "sdk-staging");
+    public string ArtifactsRoot => artifactsRoot;
+    public string RepositoryRoot => repositoryRoot;
+    public BuildTarget Target => target;
+    public string OpenSslRoot => Path.Combine(AppContext.BaseDirectory, "tools", "openssl", target.Rid);
 
-    public async Task BuildAsync(CancellationToken cancellationToken) {
+    /// <summary>
+    /// Fingerprint over significant recipe inputs: pinned source hashes, patch markers, target,
+    /// toolset/runtime profile and build options. Packaging-only edits do not change it; changing
+    /// dependency pins, patches, or build options does.
+    /// </summary>
+    public string RecipeFingerprint() {
+        var inputs = new List<string>();
+        foreach (var archive in DependencyCatalog.All) {
+            inputs.Add($"source:{archive.DirectoryName}:{archive.Sha256}");
+        }
+        inputs.Add($"openssl:{DependencyCatalog.OpenSslPackageName}:{DependencyCatalog.OpenSslVersion}");
+        inputs.Add($"scons:{DependencyCatalog.SConsVersion}");
+        inputs.Add($"target:{target.Rid}:{target.Architecture}:{target.Abi}:{target.Configuration}:{target.Crt}:{target.ToolsetProfile}");
+        inputs.AddRange(SignificantBuildOptions());
+        inputs.Add("patch:apr-crossbuild:1");
+        inputs.Add("patch:serf-arm64:1");
+        inputs.Add("patch:apr-include-compat:1");
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', inputs)));
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    private IEnumerable<string> SignificantBuildOptions() => [
+        "apr:-DAPR_INSTALL_PRIVATE_H=ON:-DAPR_BUILD_STATIC=ON",
+        "expat:-DEXPAT_SHARED_LIBS=ON",
+        "apr-util:-DAPU_HAVE_CRYPTO=ON",
+        "subversion:-DSVN_SQLITE_USE_AMALGAMATION=ON:-DSVN_ENABLE_RA_SERF=ON:-DSVN_ENABLE_SVNXX=ON:-DSVN_ENABLE_NLS=OFF:-DZLIB_USE_STATIC_LIBS=ON",
+        "zlib:shared-compat-libs",
+        "cmake:-DCMAKE_BUILD_TYPE=Release"
+    ];
+
+    /// <summary>
+    /// Validates the existing build receipt for --skip-dependencies: the recorded recipe must match
+    /// the current one, otherwise install trees must not be mixed with a different recipe.
+    /// </summary>
+    public void RequireCompatibleCache() {
+        var receipt = NativeBuildResult.Load(CacheReceiptPath);
+        var error = NativeBuildResult.CompatibilityError(receipt, target, RecipeFingerprint());
+        if (error is not null) {
+            throw new InvalidOperationException(error);
+        }
+        if (!Directory.Exists(InstallRoot)) {
+            throw new InvalidOperationException($"Install trees are missing under {InstallRoot} while the receipt claims a completed build. Rebuild without --skip-dependencies.");
+        }
+    }
+
+    /// <summary>
+    /// For --export-sdk-only: require a receipt of a completed compatible build without compiling.
+    /// </summary>
+    public void RequireCompatibleReceipt() {
+        RequireCompatibleCache();
+        var receipt = NativeBuildResult.Load(CacheReceiptPath);
+        var runtimeDirectory = Path.Combine(artifactsRoot, "native", target.Rid);
+        if (!Directory.Exists(runtimeDirectory)) {
+            throw new InvalidOperationException($"Native runtime directory {runtimeDirectory} is missing. Re-run the full build once.");
+        }
+        if (!File.Exists(Path.Combine(runtimeDirectory, "libsvn_client-1.dll"))) {
+            throw new InvalidOperationException($"The recorded build runtime does not contain libsvn_client-1.dll under {runtimeDirectory}.");
+        }
+    }
+
+    public async Task<NativeBuildResult> BuildAsync(CancellationToken cancellationToken) {
         if (!OperatingSystem.IsWindows()) {
             throw new PlatformNotSupportedException("This builder currently supports Windows targets only.");
         }
         Infrastructure.LoadVisualStudioEnvironment(target.VcVarsArchitecture);
         PrepareScons();
         RequireBuildTools();
+        if (skipDependencies) {
+            RequireCompatibleCache();
+        }
 
         var downloads = Path.Combine(CacheRoot, "downloads");
         var sources = Path.Combine(BuildRoot, "sources");
@@ -47,6 +120,101 @@ internal sealed class NativeBuilder {
         var serf = BuildSerf(sourcePaths[DependencyCatalog.Serf], apr, zlib, openssl);
         var subversion = BuildSubversion(sourcePaths[DependencyCatalog.Subversion], sourcePaths[DependencyCatalog.Sqlite], expat, apr, serf, zlib, openssl);
         GatherRuntime(subversion, apr, serf, zlib, openssl, expat);
+
+        var result = CollectBuildResult(openssl, sourcePaths);
+        result.Save(CacheRoot);
+        Console.WriteLine($"Build receipt: {CacheReceiptPath}");
+        return result;
+    }
+
+    private NativeBuildResult CollectBuildResult(string openssl, Dictionary<SourceArchive, string> sourcePaths) {
+        var components = new List<ComponentInstallation>();
+        foreach (var (name, root) in new[] {
+            ("apr", Path.Combine(InstallRoot, "apr")),
+            ("expat", Path.Combine(InstallRoot, "expat")),
+            ("serf", Path.Combine(InstallRoot, "serf")),
+            ("subversion", Path.Combine(InstallRoot, "subversion")),
+            ("zlib", Path.Combine(InstallRoot, "zlib")),
+            (DependencyCatalog.OpenSslPackageName, openssl)
+        }) {
+            components.Add(InventoryComponent(name, root));
+        }
+
+        var result = new NativeBuildResult {
+            CompletedAt = DateTimeOffset.UtcNow,
+            Target = target,
+            Subversion = new SubversionInfo { Version = DependencyCatalog.SubversionVersion, Commit = DependencyCatalog.SubversionCommit },
+            Identity = new BuildIdentity {
+                ProducerCommit = Infrastructure.GitCapture(repositoryRoot, ["rev-parse", "HEAD"]).Trim(),
+                SourceState = Infrastructure.GitCapture(repositoryRoot, ["status", "--porcelain"]).Trim().Length == 0 ? "clean" : "dirty",
+                ProducerVersion = typeof(NativeBuilder).Assembly.GetName().Version?.ToString() ?? "0.0.0",
+                CmakeVersion = Infrastructure.Capture(Infrastructure.RequireTool("cmake"), ["--version"]).Split('\n')[0].Trim(),
+                NinjaVersion = Infrastructure.Capture(Infrastructure.RequireTool("ninja"), ["--version"]).Trim(),
+                CompilerVersion = CompilerVersion(),
+                WindowsSdkVersion = Environment.GetEnvironmentVariable("WindowsSdkDir") is { Length: > 0 } sdkDirRaw
+                    ? $"{sdkDirRaw.TrimEnd('\\')} ({(Environment.GetEnvironmentVariable("WindowsSdkVersion") ?? "unknown").TrimEnd('\\')})"
+                    : null,
+                SconsVersion = DependencyCatalog.SConsVersion,
+                BuildOptions = SignificantBuildOptions().ToList(),
+                RecipeFingerprint = RecipeFingerprint()
+            },
+            Dependencies = DependencyCatalog.All.Select(archive => new DependencyEntry {
+                Name = archive.DirectoryName,
+                Version = archive.DirectoryName,
+                Source = archive.Url,
+                SourceHash = archive.Sha256,
+                Linkage = "source"
+            }).Append(new DependencyEntry {
+                Name = DependencyCatalog.OpenSslPackageName,
+                Version = DependencyCatalog.OpenSslVersion,
+                Source = "nuget:" + DependencyCatalog.OpenSslPackageName,
+                SourceHash = null,
+                Linkage = "packaged-binary"
+            }).ToList(),
+            Components = components,
+            OpenSslRoot = openssl,
+            RuntimeDirectory = Path.Combine(artifactsRoot, "native", target.Rid),
+            SourcesDirectory = Path.Combine(BuildRoot, "sources"),
+            BuildRoot = BuildRoot
+        };
+        return result;
+    }
+
+    private static ComponentInstallation InventoryComponent(string name, string root) {
+        var component = new ComponentInstallation { Name = name, InstallDirectory = root };
+        if (!Directory.Exists(root)) {
+            return component;
+        }
+        foreach (var file in Directory.EnumerateFiles(root, "*.h", SearchOption.AllDirectories)) {
+            component.Headers.Add(RelativeTo(root, file));
+        }
+        foreach (var file in Directory.EnumerateFiles(root, "*.lib", SearchOption.AllDirectories)) {
+            // An import library belongs to a DLL with the same base name; otherwise treat it as a
+            // static archive. The extension alone does not distinguish them.
+            var baseName = Path.GetFileNameWithoutExtension(file);
+            var isImportLibrary = Directory.Exists(Path.GetDirectoryName(file)!) &&
+                Directory.EnumerateFiles(root, "*.dll", SearchOption.AllDirectories)
+                    .Any(dll => Path.GetFileNameWithoutExtension(dll).Equals(baseName, StringComparison.OrdinalIgnoreCase));
+            if (isImportLibrary) {
+                component.ImportLibraries.Add(RelativeTo(root, file));
+            } else {
+                component.StaticLibraries.Add(RelativeTo(root, file));
+            }
+        }
+        foreach (var file in Directory.EnumerateFiles(root, "*.dll", SearchOption.AllDirectories)) {
+            component.RuntimeDlls.Add(RelativeTo(root, file));
+        }
+        return component;
+    }
+
+    private static string RelativeTo(string root, string path) =>
+        Path.GetRelativePath(root, path).Replace('\\', '/');
+
+    private static string CompilerVersion() {
+        // Capture cl.exe's banner through cmd so the whole tool environment applies.
+        var banner = Infrastructure.CaptureCommand("cl 2>&1 | findstr /C:\"Version\"");
+        var match = System.Text.RegularExpressions.Regex.Match(banner, @"Version (\d+(?:\.\d+)+)");
+        return match.Success ? match.Groups[1].Value : "unknown";
     }
 
     public void Pack(string? version) {
@@ -102,15 +270,20 @@ internal sealed class NativeBuilder {
         var cmakeLists = Path.Combine(source, "CMakeLists.txt");
         var replacement = $"CONFIGURE_FILE(\"{Forward(header)}\" ${{PROJECT_BINARY_DIR}}/apr_escape_test_char.h COPYONLY){Environment.NewLine}ADD_CUSTOM_TARGET(test_char_header ALL DEPENDS ${{PROJECT_BINARY_DIR}}/apr_escape_test_char.h)";
         var text = File.ReadAllText(cmakeLists);
-        var start = text.IndexOf("ADD_EXECUTABLE(gen_test_char tools/gen_test_char.c)", StringComparison.Ordinal);
-        if (start < 0) {
-            start = text.IndexOf("CONFIGURE_FILE(\"", text.IndexOf("CONFIGURE_FILE(include/apr.hwc", StringComparison.Ordinal) + 1, StringComparison.Ordinal);
+        // Idempotency: the patch must not be applied twice and must not silently no-op.
+        if (text.Contains("apr_escape_test_char.h COPYONLY", StringComparison.Ordinal)) {
+            Console.WriteLine("APR cross-build patch already applied.");
+        } else {
+            var start = text.IndexOf("ADD_EXECUTABLE(gen_test_char tools/gen_test_char.c)", StringComparison.Ordinal);
+            if (start < 0) {
+                start = text.IndexOf("CONFIGURE_FILE(\"", text.IndexOf("CONFIGURE_FILE(include/apr.hwc", StringComparison.Ordinal) + 1, StringComparison.Ordinal);
+            }
+            var end = text.IndexOf("# Generated .h files", start, StringComparison.Ordinal);
+            if (start < 0 || end < 0) {
+                throw new InvalidOperationException("The expected APR gen_test_char CMake block was not found.");
+            }
+            File.WriteAllText(cmakeLists, text[..start] + replacement + Environment.NewLine + Environment.NewLine + text[end..]);
         }
-        var end = text.IndexOf("# Generated .h files", start, StringComparison.Ordinal);
-        if (start < 0 || end < 0) {
-            throw new InvalidOperationException("The expected APR gen_test_char CMake block was not found.");
-        }
-        File.WriteAllText(cmakeLists, text[..start] + replacement + Environment.NewLine + Environment.NewLine + text[end..]);
         Infrastructure.LoadVisualStudioEnvironment(target.VcVarsArchitecture);
     }
 
@@ -126,6 +299,7 @@ internal sealed class NativeBuilder {
         if (!skipDependencies) {
             var sconstruct = Path.Combine(source, "SConstruct");
             var text = File.ReadAllText(sconstruct);
+            var original = text;
             text = text
                 .Replace("$OPENSSL/include/openssl", "$OPENSSL/include", StringComparison.Ordinal)
                 .Replace("allowed_values=('x86', 'x86_64', 'ia64')", "allowed_values=('x86', 'x86_64', 'arm64', 'ia64')", StringComparison.Ordinal)
@@ -133,7 +307,14 @@ internal sealed class NativeBuilder {
             if (!text.Contains("'ARM64': 'arm64'", StringComparison.Ordinal)) {
                 text = text.Replace("'X64'  : 'x86_64'", "'X64'  : 'x86_64',\n                      'ARM64': 'arm64',\n                      'arm64': 'arm64'", StringComparison.Ordinal);
             }
-            File.WriteAllText(sconstruct, text);
+            // Every expected replacement must take effect exactly once; re-running on an already
+            // patched tree must be a no-op, never a double application.
+            if (text != original && !text.Contains("$OPENSSL/include\",", StringComparison.Ordinal) && !original.Contains("$OPENSSL/include/openssl", StringComparison.Ordinal)) {
+                throw new InvalidOperationException("The serf SConstruct patch expected regions were not found.");
+            }
+            if (text != original) {
+                File.WriteAllText(sconstruct, text);
+            }
             Infrastructure.RequireTool("cl");
             var common = new[] { $"APR={Forward(apr)}", $"APU={Forward(apr)}", $"ZLIB={Forward(zlib)}", $"OPENSSL={Forward(openssl)}", "SOURCE_LAYOUT=0", $"TARGET_ARCH={target.SconsArchitecture}", $"PREFIX={Forward(install)}", $"LIBDIR={Forward(Path.Combine(install, "lib"))}" };
             File.Delete(Path.Combine(source, ".saved_config"));
@@ -207,7 +388,7 @@ internal sealed class NativeBuilder {
     }
 
     private void PrepareScons() {
-        const string version = "4.10.1";
+        var version = DependencyCatalog.SConsVersion;
         var environment = Path.Combine(CacheRoot, "tools", "scons-" + version);
         var scripts = Path.Combine(environment, "Scripts");
         var executable = Path.Combine(scripts, "scons.exe");
@@ -228,7 +409,7 @@ internal sealed class NativeBuilder {
     }
 
     private string GetOpenSsl() {
-        var root = Path.Combine(AppContext.BaseDirectory, "tools", "openssl", target.Rid);
+        var root = OpenSslRoot;
         var runtime = $"libssl-3-{target.OpenSslDllSuffix}.dll";
         if (!File.Exists(Path.Combine(root, "include", "openssl", "ssl.h")) || !File.Exists(Path.Combine(root, "lib", "libssl.lib")) || !File.Exists(Path.Combine(root, "bin", runtime))) {
             throw new InvalidOperationException($"The openssl-native {target.Rid} assets were not copied to the build tool output.");

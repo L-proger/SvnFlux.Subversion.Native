@@ -1,8 +1,12 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/SvnFlux.Subversion.Interop.win-x64/SvnFlux.Subversion.Interop.win-x64.csproj" />
+    <Project Path="src/SvnFlux.Subversion.Interop.linux-x64/SvnFlux.Subversion.Interop.linux-x64.csproj">
+      <Build Project="false" />
+    </Project>
     <Project Path="src/SvnFlux.Subversion.Interop.win-arm64/SvnFlux.Subversion.Interop.win-arm64.csproj" />
     <Project Path="src/SvnFlux.Subversion.Native.win-x64/SvnFlux.Subversion.Native.win-x64.csproj" />
+    <Project Path="src/SvnFlux.Subversion.Native.linux-x64/SvnFlux.Subversion.Native.linux-x64.csproj" />
     <Project Path="src/SvnFlux.Subversion.Native.win-arm64/SvnFlux.Subversion.Native.win-arm64.csproj" />
   </Folder>
   <Folder Name="/tools/">

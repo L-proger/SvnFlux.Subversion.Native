@@ -3,7 +3,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$catalogPath = Join-Path $root 'build/SvnFlux.Subversion.Native.Build/DependencyCatalog.cs'
+$catalogPath = Join-Path $root 'packaging/sources.json'
 
 function Invoke-Git([string[]] $Arguments) {
     $previousErrorActionPreference = $ErrorActionPreference
@@ -20,15 +20,9 @@ function Invoke-Git([string[]] $Arguments) {
     return $output
 }
 
-$catalog = Get-Content $catalogPath -Raw
-$versionMatch = [regex]::Match($catalog, 'SubversionVersion\s*=\s*"([^"]+)"')
-$commitMatch = [regex]::Match($catalog, 'SubversionCommit\s*=\s*"([0-9a-fA-F]{40})"')
-if (-not $versionMatch.Success -or -not $commitMatch.Success) {
-    throw 'Could not read SubversionVersion and SubversionCommit from DependencyCatalog.cs.'
-}
-
-$version = $versionMatch.Groups[1].Value
-$commit = $commitMatch.Groups[1].Value.ToLowerInvariant()
+$catalog = Get-Content $catalogPath -Raw | ConvertFrom-Json
+$version = $catalog.SubversionVersion
+$commit = $catalog.SubversionCommit
 $shortCommit = $commit.Substring(0, 7)
 $date = [DateTime]::UtcNow.ToString('yyyyMMdd')
 
@@ -45,7 +39,7 @@ if (-not ((Invoke-Git @('remote')) -contains 'origin')) {
 
 Invoke-Git @('fetch', 'origin', '--tags') | Out-Null
 
-$prefix = "svn-$version.$date.$shortCommit"
+$prefix = "svn-$version-build.$date.$shortCommit"
 $revisions = Invoke-Git @('tag', '--list', "$prefix.*") | ForEach-Object {
     if ($_ -match "^$([regex]::Escape($prefix))\.(\d+)$") {
         [int] $Matches[1]

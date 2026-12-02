@@ -1,0 +1,7 @@
+SvnFlux.Subversion.Native
+
+The SvnFlux build and wrapper code is distributed under the MIT license
+(licenses/SvnFlux.MIT.txt). The package also contains Apache Subversion,
+APR, APR-util, Serf, Expat, zlib and the SQLite amalgamation. Subversion
+includes LZ4 and utf8proc. Windows packages also redistribute OpenSSL.
+See licenses/ for the respective copyright notices and license terms.

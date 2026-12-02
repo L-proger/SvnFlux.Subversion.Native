@@ -4,4 +4,7 @@ artifacts/
 **/obj/
 .vs/
 .vscode/
-src/SvnFlux.Subversion.Interop.win-*/Generated/
+src/SvnFlux.Subversion.Interop.*/Generated/
+
+/examples/cmake-consumer/.deps/
+/examples/cmake-consumer/build/

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "sdkVersion": "1.16.0-dev.local.1",
+  "releaseRepository": "L-proger/SvnFlux.Subversion.Native",
+  "artifacts": [
+    {
+      "artifactId": "win-x64-msvc143-release-md",
+      "fileName": "SvnFluxNative-1.16.0-dev.local.1-win-x64-msvc143-release-md.zip",
+      "url": "https://github.com/L-proger/SvnFlux.Subversion.Native/releases/download/svn-1.16.0-dev.local.1/SvnFluxNative-1.16.0-dev.local.1-win-x64-msvc143-release-md.zip",
+      "sha256": "8df1246052ea97bccf9ad91e4cea1aeeebc3fad2ecfe3864faf94214b9a749e0",
+      "sizeBytes": 7337238
+    }
+  ]
+}

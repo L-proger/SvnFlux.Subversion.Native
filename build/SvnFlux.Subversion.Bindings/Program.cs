@@ -6,13 +6,14 @@ using System.Xml.Linq;
 const string bindingsNamespace = "SvnFlux.Subversion.Interop";
 var root = FindRepositoryRoot();
 var rid = args.Length == 0 ? "win-x64" : args[0];
-if (rid is not ("win-x64" or "win-arm64")) {
-    throw new ArgumentException($"Unsupported RID '{rid}'. Expected win-x64 or win-arm64.");
+var linux = rid == "linux-x64";
+if (!linux && rid is not ("win-x64" or "win-arm64")) {
+    throw new ArgumentException($"Unsupported RID '{rid}'. Expected win-x64, win-arm64 or linux-x64.");
 }
 
 var architecture = rid == "win-x64" ? "amd64" : "amd64_arm64";
-var target = rid == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
-LoadVisualStudioEnvironment(architecture);
+var target = linux ? "x86_64-unknown-linux-gnu" : rid == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
+if (!linux) LoadVisualStudioEnvironment(architecture);
 var install = Path.Combine(root, ".build", rid, "install");
 var output = Path.Combine(root, "src", $"SvnFlux.Subversion.Interop.{rid}", "Generated");
 var intermediate = Path.Combine(root, ".build", rid, "bindings");
@@ -42,7 +43,7 @@ if (forwardDeclarations.Count > 0) {
     model = GenerateModel(umbrella, headers, install, intermediate);
 }
 GenerateTypes(model, umbrella, headers, install, output, intermediate);
-GenerateOpaqueTypes(forwardDeclarations.Concat(["sockaddr", "sockaddr_in", "sockaddr_in6", "hostent", "ldap", "_iobuf", "_SYSTEMTIME", "_FILETIME"]), output);
+GenerateOpaqueTypes(linux ? forwardDeclarations.Concat(["_IO_FILE", "__dirstream"]) : forwardDeclarations.Concat(["sockaddr", "sockaddr_in", "sockaddr_in6", "hostent", "ldap", "_iobuf", "_SYSTEMTIME", "_FILETIME"]), output);
 var generatedImports = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 foreach (var library in libraries) {
     generatedImports[library.Name] = GenerateLibrary(library, ownedExports[library.Name], umbrella, headers, install, output, intermediate);
@@ -53,7 +54,7 @@ var unboundExports = libraries.ToDictionary(
     StringComparer.OrdinalIgnoreCase);
 File.WriteAllText(Path.Combine(intermediate, "unbound-exports.json"), JsonSerializer.Serialize(unboundExports, new JsonSerializerOptions { WriteIndented = true }));
 
-Console.WriteLine($"Generated {generatedImports.Sum(pair => pair.Value.Count)} imports from {libraries.Count} DLLs for {rid}; {unboundExports.Sum(pair => pair.Value.Length)} exports have no public declaration and {duplicates.Count} duplicate exports were recorded.");
+Console.WriteLine($"Generated {generatedImports.Sum(pair => pair.Value.Count)} imports from {libraries.Count} libraries for {rid}; {unboundExports.Sum(pair => pair.Value.Length)} exports have no public declaration and {duplicates.Count} duplicate exports were recorded.");
 
 string GenerateModel(string header, IReadOnlyCollection<string> traversedHeaders, string installRoot, string intermediateRoot) {
     var responsePath = Path.Combine(intermediateRoot, "api-model.rsp");
@@ -82,7 +83,7 @@ void GenerateTypes(string modelPath, string header, IReadOnlyCollection<string> 
         .Where(element => element.Name.LocalName is "struct" or "enumeration")
         .Select(element => (string?)element.Attribute("name"))
         .Where(name => !string.IsNullOrWhiteSpace(name)).Select(name => name!)
-        .Concat(["sockaddr_in", "sockaddr_in6", "_SYSTEMTIME", "_FILETIME"])
+        .Concat(linux ? new[] { "sockaddr", "sockaddr_in", "sockaddr_in6", "in_addr", "in6_addr", "sockaddr_storage", "sockaddr_un", "iovec", "rlimit", "timeval", "tm", "sem_t", "pthread_mutex_t", "__pthread_mutex_s", "__pthread_internal_list", "__va_list_tag" } : new[] { "sockaddr_in", "sockaddr_in6", "_SYSTEMTIME", "_FILETIME" })
         .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     var responsePath = Path.Combine(intermediateRoot, "types.rsp");
     var outputPath = Path.Combine(outputRoot, "Types.g.cs");
@@ -94,9 +95,15 @@ void GenerateTypes(string modelPath, string header, IReadOnlyCollection<string> 
     foreach (var traversedHeader in traversedHeaders) {
         response.Add("--traverse=" + Quote(traversedHeader));
     }
-    response.Add("--traverse=ws2def.h");
-    response.Add("--traverse=ws2ipdef.h");
-    response.Add("--traverse=minwinbase.h");
+    string[] platformHeaders = linux
+        ? ["/usr/include/x86_64-linux-gnu/bits/socket.h", "/usr/include/netinet/in.h",
+           "/usr/include/x86_64-linux-gnu/sys/un.h", "/usr/include/x86_64-linux-gnu/bits/types/struct_iovec.h",
+           "/usr/include/x86_64-linux-gnu/bits/resource.h", "/usr/include/x86_64-linux-gnu/bits/types/struct_timeval.h",
+           "/usr/include/x86_64-linux-gnu/bits/types/struct_tm.h", "/usr/include/x86_64-linux-gnu/bits/semaphore.h",
+           "/usr/include/x86_64-linux-gnu/bits/pthreadtypes.h", "/usr/include/x86_64-linux-gnu/bits/struct_mutex.h",
+           "/usr/include/x86_64-linux-gnu/bits/thread-shared-types.h"]
+        : ["ws2def.h", "ws2ipdef.h", "minwinbase.h"];
+    foreach (var platformHeader in platformHeaders) response.Add("--traverse=" + platformHeader);
     foreach (var name in names) {
         response.Add("--include=" + name);
     }
@@ -119,7 +126,7 @@ void GenerateOpaqueTypes(IEnumerable<string> names, string outputRoot) {
 }
 
 HashSet<string> GenerateLibrary(NativeLibrary library, IReadOnlyCollection<string> symbols, string umbrella, IReadOnlyCollection<string> headers, string installRoot, string outputRoot, string intermediateRoot) {
-    var libraryName = Path.GetFileNameWithoutExtension(library.Name).Replace('-', '_');
+    var libraryName = library.Name.Split('.')[0].Replace('-', '_');
     var responsePath = Path.Combine(intermediateRoot, libraryName + ".rsp");
     var outputPath = Path.Combine(outputRoot, libraryName + ".g.cs");
     var response = CreateCommonArguments(installRoot);
@@ -145,11 +152,13 @@ HashSet<string> GenerateLibrary(NativeLibrary library, IReadOnlyCollection<strin
 
 List<string> CreateCommonArguments(string installRoot) {
     var response = new List<string> {
-        "--language=c", "--config=latest-codegen", "--config=windows-types", "--config=exclude-anonymous-field-helpers",
-        "--additional=--target=" + target, "--define-macro=_WIN32=1", "--define-macro=_WIN64=1",
+        "--language=c", "--config=latest-codegen", "--config=exclude-anonymous-field-helpers",
+        "--additional=--target=" + target
+    };
+    if (!linux) response.AddRange(["--config=windows-types", "--define-macro=_WIN32=1", "--define-macro=_WIN64=1",
         "--define-macro=_WIN32_WINNT=0x0A00", "--define-macro=WINVER=0x0A00", "--define-macro=WINAPI_FAMILY=100",
         "--define-macro=" + (rid == "win-x64" ? "_AMD64_=1" : "_ARM64_=1")
-    };
+    ]);
     foreach (var include in FindIncludeDirectories(installRoot)) {
         response.Add("--include-directory=" + Quote(include));
     }
@@ -158,7 +167,8 @@ List<string> CreateCommonArguments(string installRoot) {
 
 string WriteUmbrellaHeader(IEnumerable<string> headers, string intermediateRoot, IReadOnlyCollection<string>? forwardDeclarations = null) {
     var path = Path.Combine(intermediateRoot, "public-api.h");
-    var lines = new[] { "#include <WinSock2.h>", "#include <Windows.h>", "#include <ws2ipdef.h>" }
+    string[] platformHeaders = linux ? [] : ["#include <WinSock2.h>", "#include <Windows.h>", "#include <ws2ipdef.h>"];
+    var lines = platformHeaders
         .Concat((forwardDeclarations ?? []).Select(name => $"typedef struct {name} {name};"))
         .Concat(headers.Select(header => $"#include <{Path.GetFileName(header)}>"));
     File.WriteAllLines(path, lines);
@@ -170,11 +180,23 @@ List<NativeLibrary> FindLibraries(string installRoot) {
         "libapr-1.dll", "libaprutil-1.dll", "libsvn_subr-1.dll", "libsvn_delta-1.dll", "libsvn_diff-1.dll",
         "libsvn_wc-1.dll", "libsvn_ra-1.dll", "libsvn_client-1.dll", "libsvn_fs-1.dll", "libsvn_repos-1.dll"
     ];
+    if (linux) {
+        var folder = Path.Combine(root, "artifacts/native", rid);
+        return names.Select(name => {
+            var path = Directory.GetFiles(folder, Path.GetFileNameWithoutExtension(name) + ".so.*").Single();
+            return new NativeLibrary(Path.GetFileName(path), path);
+        }).ToList();
+    }
     return names.Select(name => new NativeLibrary(name, Directory.EnumerateFiles(installRoot, name, SearchOption.AllDirectories).Single())).ToList();
 }
 
 HashSet<string> ReadExports(NativeLibrary library) {
     var result = new HashSet<string>(StringComparer.Ordinal);
+    if (linux) {
+        var symbols = Capture("nm", ["-D", "--defined-only", "--format=posix", library.Path], root);
+        return symbols.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split(' ')[0].Split('@')[0]).ToHashSet(StringComparer.Ordinal);
+    }
     var text = Capture("dumpbin.exe", ["/nologo", "/exports", library.Path], root);
     foreach (var line in text.Split('\n')) {
         var match = Regex.Match(line, @"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(?<name>\S+)");
@@ -189,8 +211,8 @@ HashSet<string> ReadExports(NativeLibrary library) {
 }
 
 List<string> FindHeaders(string installRoot) {
-    var svn = Path.Combine(installRoot, "subversion", "include", "subversion-1");
-    var apr = Path.Combine(installRoot, "apr", "include", "apr-1");
+    var svn = Path.Combine(installRoot, linux ? "" : "subversion", "include", "subversion-1");
+    var apr = Path.Combine(installRoot, linux ? "" : "apr", "include", "apr-1");
     return Directory.EnumerateFiles(svn, "svn_*.h").Concat(Directory.EnumerateFiles(apr, "*.h"))
         .Where(path => !Path.GetFileName(path).Contains("private", StringComparison.OrdinalIgnoreCase))
         .Order(StringComparer.OrdinalIgnoreCase).ToList();
@@ -198,9 +220,13 @@ List<string> FindHeaders(string installRoot) {
 
 IEnumerable<string> FindIncludeDirectories(string installRoot) {
     var nativeIncludes = new[] {
-        Path.Combine(installRoot, "subversion", "include", "subversion-1"),
-        Path.Combine(installRoot, "apr", "include", "apr-1")
+        Path.Combine(installRoot, linux ? "" : "subversion", "include", "subversion-1"),
+        Path.Combine(installRoot, linux ? "" : "apr", "include", "apr-1")
     };
+    if (linux) {
+        // libclang ships with the generator. Use the host compiler's intrinsic C headers.
+        return nativeIncludes.Append(Capture("cc", ["-print-file-name=include"], root).Trim());
+    }
     var visualStudioIncludes = (Environment.GetEnvironmentVariable("INCLUDE") ?? "")
         .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     return nativeIncludes.Concat(visualStudioIncludes).Distinct(StringComparer.OrdinalIgnoreCase);
@@ -254,6 +280,13 @@ string Capture(string fileName, IEnumerable<string> arguments, string workingDir
 void RunGenerator(IEnumerable<string> arguments, string outputPath) {
     Console.WriteLine($"> dotnet {string.Join(' ', arguments)}");
     var startInfo = CreateStartInfo("dotnet", arguments, root, false);
+    if (linux) {
+        var cache = Capture("dotnet", ["nuget", "locals", "global-packages", "--list"], root).Split(':', 2)[1].Trim();
+        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "dotnet-tools.json")));
+        var version = manifest.RootElement.GetProperty("tools").GetProperty("clangsharppinvokegenerator").GetProperty("version").GetString()!;
+        var tool = Path.Combine(cache, "clangsharppinvokegenerator.linux-x64", version, "tools/any/linux-x64");
+        startInfo.Environment["LD_LIBRARY_PATH"] = string.Join(':', new[] { tool, Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") }.Where(path => !string.IsNullOrEmpty(path)));
+    }
     using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start dotnet.");
     process.WaitForExit();
     if (process.ExitCode < 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0) {
