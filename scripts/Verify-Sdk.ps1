@@ -96,21 +96,29 @@ try {
     Write-Host "== 5. run the smoke host with the runtime deployed from the SDK"
     $exe = Join-Path $buildDir 'svncore.exe'
     if (-not (Test-Path -LiteralPath $exe)) { Fail 'smoke host executable missing' }
-    # Keep system paths, drop producer/TortoiseSVN/OpenSSL locations, bound the runtime.
-    $originalPath = $env:PATH
-    $env:PATH = ([string]$originalPath) -split ';' | Where-Object {
-        $_ -and ($_ -notmatch '\.build' -and $_ -notmatch 'TortoiseSVN' -and $_ -notmatch 'SvnFlux')
+    if ((Get-PEMachine $exe) -ne $wantMachine) { Fail "smoke executable architecture differs from SDK" }
+    $cppSmoke = 'not-run'
+    $hostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($Rid -eq 'win-arm64' -and $hostArch -ne 'Arm64') {
+        Write-Host "   ARM64 executable compiled and linked; execution skipped on $hostArch."
+    } else {
+        # Keep system paths, drop producer/TortoiseSVN/OpenSSL locations, bound the runtime.
+        $originalPath = $env:PATH
+        $env:PATH = (($originalPath -split ';') | Where-Object {
+            $_ -and ($_ -notmatch '\.build' -and $_ -notmatch 'TortoiseSVN' -and $_ -notmatch 'SvnFlux')
+        }) -join ';'
+        try {
+            $result = Start-Process -FilePath $exe -WorkingDirectory $buildDir -NoNewWindow -Wait -PassThru `
+                -RedirectStandardOutput (Join-Path $buildDir 'smoke-out.txt') -RedirectStandardError (Join-Path $buildDir 'smoke-err.txt')
+        } finally {
+            $env:PATH = $originalPath
+        }
+        Get-Content -LiteralPath (Join-Path $buildDir 'smoke-out.txt') | ForEach-Object { Write-Host "   | $_" }
+        $errText = Get-Content -LiteralPath (Join-Path $buildDir 'smoke-err.txt') -Raw
+        if ($errText) { Write-Host "   stderr: $errText" }
+        if ($result.ExitCode -ne 0) { Fail "smoke host exited with $($result.ExitCode)" }
+        $cppSmoke = 'passed'
     }
-    try {
-        $result = Start-Process -FilePath $exe -WorkingDirectory $buildDir -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput (Join-Path $buildDir 'smoke-out.txt') -RedirectStandardError (Join-Path $buildDir 'smoke-err.txt')
-    } finally {
-        $env:PATH = $originalPath
-    }
-    Get-Content -LiteralPath (Join-Path $buildDir 'smoke-out.txt') | ForEach-Object { Write-Host "   | $_" }
-    $errText = Get-Content -LiteralPath (Join-Path $buildDir 'smoke-err.txt') -Raw
-    if ($errText) { Write-Host "   stderr: $errText" }
-    if ($result.ExitCode -ne 0) { Fail "smoke host exited with $($result.ExitCode)" }
 
     Write-Host "== 6. NuGet vs SDK runtime hashes for this build"
     $runtimeDir = Join-Path $repoRoot "artifacts\native\$Rid"
@@ -137,7 +145,8 @@ try {
         sdkVersion      = $manifest.sdkVersion
         payloadChecked  = $payloadChecked
         peArchChecked   = $true
-        cppSmoke        = 'passed'
+        packageCheck    = 'passed'
+        cppSmoke        = $cppSmoke
         runtimeHashes   = $compared
         networkSvnChecks= 'not-in-scope'
     }

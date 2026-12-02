@@ -256,7 +256,7 @@ jobs:
                   "sizeBytes": size,
                   "verification": {
                       "build": "passed",
-                      "packageCheck": verification.get("cppSmoke", "not-run"),
+                      "packageCheck": verification.get("packageCheck", "not-run"),
                       "cppSmoke": verification.get("cppSmoke", "not-run"),
                       "networkSvnChecks": "not-in-scope",
                   },
