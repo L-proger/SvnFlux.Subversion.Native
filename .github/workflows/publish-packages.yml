@@ -277,8 +277,11 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets > release.json; then
-            echo "Release tag $RELEASE_TAG does not exist; refusing to create tags from arbitrary branches."
-            exit 1
+            if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+              echo "Create the release for $RELEASE_TAG before publishing it manually."
+              exit 1
+            fi
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
           fi
           for zip in sdk/*/*.zip; do
             name=$(basename "$zip")
