@@ -221,8 +221,7 @@ jobs:
           name: svn-sdk-win-x64
           path: sdk/win-x64
 
-      - name: Download ARM64 SDK artifacts (when built)
-        continue-on-error: true
+      - name: Download ARM64 SDK artifacts
         uses: actions/download-artifact@v6
         with:
           name: svn-sdk-win-arm64
@@ -235,22 +234,26 @@ jobs:
           version='${{ needs.resolve-version.outputs.version }}'
           mkdir -p out
           python3 - "$version" <<'PYEOF'
-          import glob, hashlib, json, os, sys
+          import hashlib, json, os, sys
           version = sys.argv[1]
           entries = []
           sums = []
-          for zip_path in sorted(glob.glob('sdk/*/*.zip')):
-              rid = os.path.basename(os.path.dirname(zip_path))
-              digest = hashlib.sha256(open(zip_path, 'rb').read()).hexdigest()
+          for rid in ("win-x64", "win-arm64"):
+              artifact_id = f"{rid}-msvc143-release-md"
+              name = f"SvnFluxNative-{version}-{artifact_id}.zip"
+              folder = os.path.join("sdk", rid)
+              zip_path = os.path.join(folder, "sdk-packages", name)
+              digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
               size = os.path.getsize(zip_path)
-              report = os.path.join(os.path.dirname(zip_path), rid, 'sdk-verification.json')
-              report = glob.glob('sdk/%s/*/sdk-verification.json' % rid)
-              verification = json.load(open(report[0])) if report else {}
-              name = os.path.basename(zip_path)
+              report = os.path.join(folder, "verification", artifact_id, "sdk-verification.json")
+              with open(report, encoding="utf-8-sig") as stream:
+                  verification = json.load(stream)
+              if verification["zipSha256"] != digest or verification["sdkVersion"] != version:
+                  raise ValueError(f"Verification report does not match {name}")
               entries.append({
                   "fileName": name,
                   "sdkVersion": version,
-                  "artifactId": name[len('SvnFluxNative-%s-' % version):-len('.zip')],
+                  "artifactId": artifact_id,
                   "url": "https://github.com/%s/releases/download/%s/%s" % (os.environ['GITHUB_REPOSITORY'], os.environ['RELEASE_TAG'], name),
                   "sha256": digest,
                   "sizeBytes": size,
@@ -283,7 +286,7 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
           fi
-          for zip in sdk/*/*.zip; do
+          for zip in sdk/*/sdk-packages/*.zip; do
             name=$(basename "$zip")
             local_sha=$(sha256sum "$zip" | cut -d' ' -f1)
             existing=$(gh release view "$RELEASE_TAG" --json assets -q ".assets[] | select(.name==\"$name\") | .name" || true)
